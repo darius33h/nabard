@@ -21,8 +21,8 @@ android {
         applicationId "ir.nabard.game"
         minSdk 24
         targetSdk 34
-        versionCode 5
-        versionName "2.2"
+        versionCode 6
+        versionName "3.0"
     }
 }
 END
@@ -69,36 +69,52 @@ import org.json.JSONObject;
 public class MainActivity extends Activity {
     private static final int PORT = 47821;
     private WebView web;
-    private volatile ServerSocket server;
-    private volatile Socket socket;
-    private volatile PrintWriter out;
+        private volatile ServerSocket server;
     private volatile int session = 0;
-    private final ExecutorService sender = Executors.newSingleThreadExecutor();
+    private final ExecutorService control = Executors.newSingleThreadExecutor();
+    private final Map<Integer, Peer> peers = new ConcurrentHashMap<>();
 
-    private void emit(final int id, final String type, final String data) {
+    private static class Peer {
+        final Socket socket;
+        final PrintWriter out;
+        final ExecutorService sender = Executors.newSingleThreadExecutor();
+        Peer(Socket s) throws IOException {
+            socket = s;
+            out = new PrintWriter(new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), "UTF-8")), true);
+        }
+        void send(final String m) { if (!sender.isShutdown()) sender.execute(() -> out.println(m)); }
+        void close() { sender.shutdown(); try { sender.awaitTermination(200, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { } try { socket.close(); } catch (IOException e) { } }
+    }
+
+    private void emit(final int id, final String type, final String data, final int from) {
         runOnUiThread(() -> {
-            if (id == session) web.evaluateJavascript("netEvent(" + JSONObject.quote(type) + "," + JSONObject.quote(data) + ")", null);
+            if (id == session) web.evaluateJavascript("netEvent(" + JSONObject.quote(type) + "," + JSONObject.quote(data) + "," + from + ")", null);
         });
     }
 
     private void closeNet() {
         session++;
-        out = null;
-        try { if (socket != null) socket.close(); } catch (IOException e) { }
+        for (Peer p : peers.values()) {
+            p.close();
+        }
+        peers.clear();
         try { if (server != null) server.close(); } catch (IOException e) { }
-        socket = null;
         server = null;
     }
 
-    private void talk(int id, Socket s) throws IOException {
-        s.setTcpNoDelay(true);
-        socket = s;
-        out = new PrintWriter(new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), "UTF-8")), true);
-        BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
-        emit(id, "open", "");
-        String line;
-        while (id == session && (line = in.readLine()) != null) emit(id, "msg", line);
-        emit(id, "closed", "");
+    private void talk(int id, Socket s, int number) {
+        Peer p = null;
+        try {
+            s.setTcpNoDelay(true);
+            p = new Peer(s);
+            peers.put(number, p);
+            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            emit(id, "open", "", number);
+            String line;
+            while (id == session && (line = in.readLine()) != null) emit(id, "msg", line, number);
+        } catch (IOException e) { }
+        if (p != null) p.close();
+        if (id == session) { peers.remove(number); emit(id, "closed", "", number); }
     }
 
     public class Bridge {
@@ -106,9 +122,9 @@ public class MainActivity extends Activity {
         @JavascriptInterface public String get(String key) { return prefs().getString(key, ""); }
         @JavascriptInterface public void set(String key, String value) { prefs().edit().putString(key, value).apply(); }
 
-        @JavascriptInterface public void host() {
-            sender.execute(() -> { // به ترتیب، بعد از بستن ارتباط قبلی
-      closeNet();
+            @JavascriptInterface public void host() {
+            control.execute(() -> {
+                closeNet();
                 final int id = session;
                 new Thread(() -> {
                     try {
@@ -116,15 +132,21 @@ public class MainActivity extends Activity {
                         ss.setReuseAddress(true);
                         ss.bind(new InetSocketAddress(PORT));
                         server = ss;
-                        talk(id, ss.accept());
-                    } catch (Exception e) { emit(id, "error", ""); }
+                        int next = 1;
+                        while (id == session) {
+                            final Socket s = ss.accept();
+                            if (peers.size() >= 9) { s.close(); continue; }
+                            final int number = next++;
+                            new Thread(() -> talk(id, s, number)).start();
+                        }
+                    } catch (Exception e) { emit(id, "error", "", 0); }
                 }).start();
-    });
+            });
         }
 
         @JavascriptInterface public void join(final String ip) {
-            sender.execute(() -> { // به ترتیب، بعد از بستن ارتباط قبلی
-      closeNet();
+            control.execute(() -> {
+                closeNet();
                 final int id = session;
                 new Thread(() -> {
                     try {
@@ -135,20 +157,24 @@ public class MainActivity extends Activity {
                             if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { n.bindSocket(s); break; }
                         }
                         s.connect(new InetSocketAddress(ip, PORT), 6000);
-                        talk(id, s);
-                    } catch (Exception e) { emit(id, "error", ""); }
+                        talk(id, s, 0);
+                    } catch (Exception e) { emit(id, "error", "", 0); }
                 }).start();
-    });
+            });
         }
 
-        @JavascriptInterface public void send(final String message) {
-            final PrintWriter w = out;
-            if (w != null) sender.execute(() -> w.println(message));
+        @JavascriptInterface public void send(String message) { for (Peer p : peers.values()) p.send(message); }
+
+        @JavascriptInterface public void sendTo(int number, String message) {
+            Peer p = peers.get(number);
+            if (p != null) p.send(message);
         }
 
-        @JavascriptInterface public void close() {
-            sender.execute(() -> closeNet());
+        @JavascriptInterface public void sendExcept(int number, String message) {
+            for (Map.Entry<Integer, Peer> e : peers.entrySet()) if (e.getKey() != number) e.getValue().send(message);
         }
+
+        @JavascriptInterface public void close() { control.execute(() -> closeNet()); }
 
         @JavascriptInterface public String gateway() {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
